@@ -80,7 +80,7 @@ struct PaywallSheetModifier<Sheet: View>: ViewModifier {
             }
             .onChange(of: paywall.pendingFailure) { _ in take() }
             .onChange(of: presented) { if $0 == nil { take() } }
-            .onChange(of: anchor.inWindow) { _ in
+            .onChange(of: anchor.windowChanges) { _ in
                 paywall.presentersChanged()
                 take()
             }
@@ -119,8 +119,12 @@ extension EnvironmentValues {
 /// whether it is in a window and free to present.
 @MainActor
 final class PaywallPresenterAnchor: ObservableObject {
-    /// Whether the presenter's view is in a window; changes re-run every presenter's `take()`.
-    @Published var inWindow = false
+    /// Whether the presenter's view is in a window. Plain state, current the moment the view moves, so
+    /// `shouldPresent` never reads a stale value.
+    private(set) var inWindow = false
+    /// Bumped a turn after `inWindow` changes, to re-run every presenter's `take()`. Not published from the move
+    /// itself: SwiftUI inserts and removes the probe view during a view update, and publishing there is undefined.
+    @Published private(set) var windowChanges = 0
     var depth = 0
     /// The confirmation a beat after this presenter decided to take the denial.
     var pendingTake: Task<Void, Never>?
@@ -132,6 +136,14 @@ final class PaywallPresenterAnchor: ObservableObject {
         var attachedOnce = false
 
         var isGone: Bool { attachedOnce && !inWindow }
+
+        /// The probe view entered (`true`) or left a window.
+        func probeMoved(inWindow: Bool) {
+            if inWindow { attachedOnce = true }
+            guard self.inWindow != inWindow else { return }
+            self.inWindow = inWindow
+            Task { @MainActor in self.windowChanges &+= 1 }
+        }
 
         /// In a window, and neither the controller this presenter's view belongs to nor one of its ancestors is
         /// presenting something already. A presenter without a view yet counts as free.
@@ -167,10 +179,7 @@ final class PaywallPresenterAnchor: ObservableObject {
             view.isHidden = true
             view.isUserInteractionEnabled = false
             let anchor = anchor
-            view.moved = { inWindow in
-                if inWindow { anchor.attachedOnce = true }
-                if anchor.inWindow != inWindow { anchor.inWindow = inWindow }
-            }
+            view.moved = { anchor.probeMoved(inWindow: $0) }
             anchor.view = view
             return view
         }
